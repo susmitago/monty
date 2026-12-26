@@ -323,6 +323,27 @@ assert list(enumerate(iterable=['a'], start=2)) == [(2, 'a')]
 assert list(enumerate(start=2, iterable=['a'])) == [(2, 'a')]
 assert list(enumerate(['a'], start=True)) == [(1, 'a')]
 
+# the index grows past 64 bits, and may start beyond them in either direction
+assert list(enumerate('ab', 2**63 - 1)) == [(2**63 - 1, 'a'), (2**63, 'b')]
+assert list(enumerate('ab', start=10**30)) == [(10**30, 'a'), (10**30 + 1, 'b')]
+assert list(enumerate('ab', -(2**63) - 1)) == [(-(2**63) - 1, 'a'), (-(2**63), 'b')]
+assert list(enumerate('', 2**63 - 1)) == []
+
+
+# start goes through __index__, and is checked before the iterable
+class Start:
+    def __index__(self):
+        return 5
+
+
+assert list(enumerate('ab', Start())) == [(5, 'a'), (6, 'b')]
+for bad_start, type_name in [(1.0, 'float'), ('1', 'str'), (None, 'NoneType')]:
+    try:
+        enumerate(1, bad_start)
+        assert False, 'expected TypeError'
+    except TypeError as e:
+        assert str(e) == f"'{type_name}' object cannot be interpreted as an integer"
+
 # enumerate string
 assert list(enumerate('ab')) == [(0, 'a'), (1, 'b')]
 

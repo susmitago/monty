@@ -1,12 +1,14 @@
 //! Implementation of the enumerate() builtin function.
 
+use num_bigint::BigInt;
+
 use crate::{
     args::ArgValues,
     bytecode::VM,
     defer_drop,
-    exception_private::{ExcType, ExcTypeExt, RunResult, SimpleException},
-    heap::{DropGuard, DropWithContext},
-    types::{List, Tuple},
+    exception_private::{ExcType, ExcTypeExt, RunResult},
+    heap::{DropGuard, DropWithContext, Heap},
+    types::{List, LongInt, Tuple, long_int::integer_value},
     value::Value,
 };
 
@@ -16,39 +18,71 @@ use crate::{
 /// Note: In Python this returns an iterator, but we return a list for simplicity.
 pub fn builtin_enumerate(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
     let (iterable, start) = extract_enumerate_args(args, vm)?;
-    // Guard `start` before building the iterator: a non-iterable `iterable`
-    // errors out of `py_iter`, and a heap-backed start must not leak.
+    // Guard both before resolving `start`: a bad one errors out, as does a
+    // non-iterable `iterable`, and neither may leak the other.
     defer_drop!(start, vm);
+    let mut iterable_guard = DropGuard::new(iterable, vm);
+    let mut counter = Counter::from_start(start.as_ref(), iterable_guard.as_parts_mut().1)?;
+    let (iterable, vm) = iterable_guard.into_parts();
     let iter = iterable.into_py_iter(vm)?.require_synchronous(vm)?;
     defer_drop!(iter, vm);
     let mut iter = iter.read(vm);
-
-    // Get start index (default 0)
-    let mut index: i64 = match start {
-        Some(Value::Int(n)) => *n,
-        Some(Value::Bool(b)) => i64::from(*b),
-        Some(v) => {
-            let type_name = v.py_type_name(vm);
-            return Err(SimpleException::new_msg(
-                ExcType::TypeError,
-                format!("'{type_name}' object cannot be interpreted as an integer"),
-            )
-            .into());
-        }
-        None => 0,
-    };
 
     let result: Vec<Value> = Vec::new();
     let mut result_guard = DropGuard::new(result, vm);
     let (result, vm) = result_guard.as_parts_mut();
 
     while let Some(item) = iter.py_next(vm)? {
-        result.push(Tuple::two([Value::Int(index), item], vm.heap));
-        index += 1;
+        let index = counter.next_value(vm.heap);
+        result.push(Tuple::two([index, item], vm.heap));
     }
 
     let (result, vm) = result_guard.into_parts();
     Ok(List::allocate(result, vm.heap))
+}
+
+/// The running index, which like CPython's leaves machine integers only once it outgrows them.
+enum Counter {
+    Small(i64),
+    Big(BigInt),
+}
+
+impl Counter {
+    /// Resolves `start` through `__index__`, defaulting to 0.
+    fn from_start(start: Option<&Value>, vm: &mut VM<'_>) -> RunResult<Self> {
+        let Some(start) = start else {
+            return Ok(Self::Small(0));
+        };
+        let index = start.py_index_sync(vm)?;
+        defer_drop!(index, vm);
+        Ok(match index {
+            Value::Int(n) => Self::Small(*n),
+            other => Self::Big(
+                integer_value(other, vm)
+                    .expect("__index__ resolves to an integer")
+                    .into_owned(),
+            ),
+        })
+    }
+
+    /// Returns the current index and advances past it.
+    fn next_value(&mut self, heap: &Heap) -> Value {
+        match self {
+            Self::Small(n) => {
+                let current = *n;
+                *self = match current.checked_add(1) {
+                    Some(next) => Self::Small(next),
+                    None => Self::Big(BigInt::from(current) + 1),
+                };
+                Value::Int(current)
+            }
+            Self::Big(n) => {
+                let value = LongInt::new(n.clone()).into_value(heap);
+                *n += 1;
+                value
+            }
+        }
+    }
 }
 
 /// Extracts `enumerate(iterable, start=0)` arguments, faithfully mirroring
